@@ -21,9 +21,12 @@ import { renderMessageBody } from "./parse";
 import {
   clearSessionCookie,
   clearStateCookie,
+  clearUserCookie,
   getSessionAccountId,
+  getUserToken,
   sessionCookie,
   stateCookie,
+  userCookie,
   verifyState,
 } from "./session";
 import {
@@ -33,6 +36,18 @@ import {
   syncNow,
   watchStatus,
 } from "./sync";
+import {
+  clearLoginFailures,
+  clientIp,
+  hasUsers,
+  issueSession,
+  loginBlockedFor,
+  recordLoginFailure,
+  revokeSession,
+  userForToken,
+  verifyLogin,
+} from "./users";
+import type { UserRow } from "./db";
 
 function json(data: unknown, status = 200, extraHeaders?: HeadersInit): Response {
   const headers = new Headers(extraHeaders);
@@ -41,6 +56,9 @@ function json(data: unknown, status = 200, extraHeaders?: HeadersInit): Response
 }
 
 function requireAccount(req: Request): number | Response {
+  // Belt and braces: every data route is already wrapped in `gate`, but this
+  // makes a route that someone forgets to wrap fail closed rather than open.
+  if (!currentUser(req)) return json({ error: "login_required" }, 401);
   const id = getSessionAccountId(req);
   if (id === null || !getAccountById(id)) {
     return json({ error: "unauthorized" }, 401);
@@ -54,18 +72,123 @@ function redirect(location: string, extraHeaders?: HeadersInit): Response {
   return new Response(null, { status: 302, headers });
 }
 
+// --- Client login gate ------------------------------------------------------
+
+/** The logged-in client user, or null. */
+export function currentUser(req: Request): UserRow | null {
+  return userForToken(getUserToken(req));
+}
+
+/**
+ * Rejects cross-site state-changing requests. SameSite=Lax already stops the
+ * cookie from riding along on a cross-site POST; this is a cheap second check
+ * now that the server is internet-facing.
+ */
+function originAllowed(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true; // non-browser client or same-origin navigation
+  try {
+    return new URL(origin).host === new URL(req.url).host;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wraps a handler so it only runs for a logged-in client. `mode` picks the
+ * failure shape: JSON for the API, a redirect for browser navigations.
+ */
+export function gate<T extends Request>(
+  handler: (req: T) => Response | Promise<Response>,
+  mode: "json" | "redirect" = "json",
+): (req: T) => Response | Promise<Response> {
+  return (req: T) => {
+    if (!currentUser(req)) {
+      return mode === "redirect"
+        ? redirect("/?error=login_required")
+        : json({ error: "login_required" }, 401);
+    }
+    if (req.method !== "GET" && req.method !== "HEAD" && !originAllowed(req)) {
+      return json({ error: "bad_origin" }, 403);
+    }
+    return handler(req);
+  };
+}
+
 // --- Auth -------------------------------------------------------------------
 
 export function me(req: Request): Response {
+  const user = currentUser(req);
+  if (!user) {
+    // Nothing about the archive is revealed before login.
+    return json({ user: null, account: null, googleConfigured: googleConfigured() });
+  }
   const id = getSessionAccountId(req);
   const account = id !== null ? getAccountById(id) : null;
-  if (!account) {
-    return json({ account: null, googleConfigured: googleConfigured() });
-  }
   return json({
-    account: { email: account.email },
-    googleConfigured: true,
+    user: { username: user.username },
+    account: account ? { email: account.email } : null,
+    googleConfigured: googleConfigured(),
   });
+}
+
+export async function clientLogin(req: Request): Promise<Response> {
+  if (!originAllowed(req)) return json({ error: "bad_origin" }, 403);
+
+  if (!hasUsers()) {
+    return json(
+      {
+        error: "no_users",
+        message:
+          "No client logins exist yet. Create one on the server with: bun scripts/user.ts add <username>",
+      },
+      503,
+    );
+  }
+
+  let username = "";
+  let password = "";
+  try {
+    const body = (await req.json()) as { username?: string; password?: string };
+    username = (body?.username ?? "").trim();
+    password = body?.password ?? "";
+  } catch {
+    return json({ error: "bad_request" }, 400);
+  }
+  if (!username || !password) {
+    return json({ error: "missing_credentials" }, 400);
+  }
+
+  // Throttle per username+IP so one noisy client cannot lock out another user.
+  const key = `${username.toLowerCase()}|${clientIp(req)}`;
+  const blocked = loginBlockedFor(key);
+  if (blocked > 0) {
+    return json({ error: "rate_limited", retryAfter: blocked }, 429, {
+      "Retry-After": String(blocked),
+    });
+  }
+
+  const user = await verifyLogin(username, password);
+  if (!user) {
+    recordLoginFailure(key);
+    // Deliberately vague: never reveal whether the username exists.
+    return json({ error: "invalid_credentials" }, 401);
+  }
+
+  clearLoginFailures(key);
+  const session = issueSession(user.id, req.headers.get("user-agent"));
+  return json({ ok: true, user: { username: user.username } }, 200, {
+    "Set-Cookie": userCookie(session.token, session.maxAge),
+  });
+}
+
+export function clientLogout(req: Request): Response {
+  revokeSession(getUserToken(req));
+  const headers = new Headers();
+  // Drop the Gmail account selection too, so the next client starts clean.
+  headers.append("Set-Cookie", clearUserCookie());
+  headers.append("Set-Cookie", clearSessionCookie());
+  return json({ ok: true }, 200, headers);
 }
 
 export function authStart(): Response {
@@ -93,6 +216,15 @@ export async function authCallback(req: Request): Promise<Response> {
   try {
     const tokens = await exchangeCode(code);
     const profile = await fetchProfileWithToken(tokens.access_token);
+
+    // Only allowlisted mailboxes may be attached. Without this, a client login
+    // would be enough to point the archiver at any Google account.
+    const allowed = config.allowedGoogleEmails;
+    if (allowed.length > 0 && !allowed.includes(profile.emailAddress.toLowerCase())) {
+      console.warn(`Rejected OAuth for non-allowlisted account: ${profile.emailAddress}`);
+      return redirect("/?error=email_not_allowed", headers);
+    }
+
     const account = upsertAccount({
       email: profile.emailAddress,
       access_token: tokens.access_token,

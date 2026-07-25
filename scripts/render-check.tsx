@@ -1,5 +1,6 @@
 /** Throwaway SSR smoke test: verifies the React components render expected UI. */
 import { renderToStaticMarkup } from "react-dom/server";
+import { ClientLogin } from "../src/components/ClientLogin";
 import { Login } from "../src/components/Login";
 import { MessageList } from "../src/components/MessageList";
 import { MessageView } from "../src/components/MessageView";
@@ -10,14 +11,43 @@ function assert(name: string, cond: boolean) {
   if (!cond) process.exitCode = 1;
 }
 
+// --- Client login gate ---
+
+const clientLogin = renderToStaticMarkup(<ClientLogin onSuccess={() => {}} />);
+assert(
+  "client login: has a username field",
+  /autocomplete="username"/i.test(clientLogin),
+);
+assert(
+  "client login: has a masked password field",
+  clientLogin.includes('type="password"'),
+);
+assert("client login: has a submit button", clientLogin.includes("Sign in"));
+assert(
+  "client login: leaks nothing about the archive",
+  !clientLogin.includes("Sign in with Google") && !clientLogin.includes("/auth/google"),
+);
+
+// --- Gmail connect screen (only reachable once signed in) ---
+
 const loginConfigured = renderToStaticMarkup(
-  <Login googleConfigured={true} error={null} />,
+  <Login googleConfigured={true} error={null} username="max" onSignOut={() => {}} />,
 );
 assert("login: shows Sign in with Google", loginConfigured.includes("Sign in with Google"));
 assert("login: links to /auth/google", loginConfigured.includes('href="/auth/google"'));
+assert("login: shows the signed-in client", loginConfigured.includes("max"));
+
+const loginNotAllowed = renderToStaticMarkup(
+  <Login googleConfigured={true} error="email_not_allowed" username="max" onSignOut={() => {}} />,
+);
+assert(
+  "login: explains a rejected non-allowlisted account",
+  loginNotAllowed.includes("allowlist") &&
+    loginNotAllowed.includes("ALLOWED_GOOGLE_EMAILS"),
+);
 
 const loginUnconfigured = renderToStaticMarkup(
-  <Login googleConfigured={false} error="not_configured" />,
+  <Login googleConfigured={false} error="not_configured" username={null} onSignOut={() => {}} />,
 );
 assert(
   "login: shows not-configured notice",

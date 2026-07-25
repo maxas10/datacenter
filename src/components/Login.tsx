@@ -1,6 +1,9 @@
 interface LoginProps {
   googleConfigured: boolean;
   error: string | null;
+  /** The signed-in client, shown so it is clear which login is active. */
+  username: string | null;
+  onSignOut: () => void;
 }
 
 const ERROR_TEXT: Record<string, string> = {
@@ -9,9 +12,12 @@ const ERROR_TEXT: Record<string, string> = {
   invalid_state: "Login could not be verified (state mismatch). Please try again.",
   auth_failed: "Sign-in failed while exchanging the authorization code. Please try again.",
   access_denied: "You declined the permission request.",
+  login_required: "Your session expired. Please sign in again.",
+  email_not_allowed:
+    "That Google account is not on this server's allowlist. Ask the administrator to add it to ALLOWED_GOOGLE_EMAILS.",
 };
 
-export function Login({ googleConfigured, error }: LoginProps) {
+export function Login({ googleConfigured, error, username, onSignOut }: LoginProps) {
   const message = error ? (ERROR_TEXT[error] ?? `Sign-in error: ${error}`) : null;
 
   return (
@@ -20,8 +26,8 @@ export function Login({ googleConfigured, error }: LoginProps) {
         <div className="text-4xl mb-2">📥</div>
         <h1 className="text-2xl font-bold text-slate-900">Gmail Archive</h1>
         <p className="mt-2 text-slate-500 text-sm">
-          Watch your Gmail, store every message and attachment locally, and browse
-          them here — images and all.
+          Connect a Gmail account to archive. Messages and attachments are stored on
+          this server and browsable here — images and all.
         </p>
 
         {message && (
@@ -49,6 +55,18 @@ export function Login({ googleConfigured, error }: LoginProps) {
           Requests full Gmail access so it can read, archive, and delete messages on
           your behalf.
         </p>
+
+        {username && (
+          <div className="mt-6 pt-4 border-t border-slate-200 flex items-center justify-center gap-2 text-xs text-slate-400">
+            <span>
+              Signed in as <span className="font-medium text-slate-600">{username}</span>
+            </span>
+            <span aria-hidden>·</span>
+            <button onClick={onSignOut} className="text-slate-500 hover:text-slate-800 underline">
+              Sign out
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

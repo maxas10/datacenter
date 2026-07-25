@@ -58,6 +58,9 @@ export interface WatchStatus {
 }
 
 export interface MeResponse {
+  /** The signed-in client (the login gate). Null means "not signed in". */
+  user: { username: string } | null;
+  /** The Gmail account attached to this session, once OAuth has completed. */
   account: { email: string } | null;
   googleConfigured: boolean;
 }

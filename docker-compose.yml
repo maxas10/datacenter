@@ -1,0 +1,44 @@
+# Runs the archive as a always-on service on this machine, published at
+# https://mail.mseung.dev through a Cloudflare Tunnel.
+#
+# The tunnel dials out to Cloudflare, so nothing needs to be port-forwarded and
+# the machine's home IP is never exposed. The app itself is only reachable on
+# loopback (for local admin) and from the tunnel container.
+#
+#   docker compose up -d --build     start / update
+#   docker compose logs -f           follow logs
+#   docker compose down              stop
+#
+# See README.md ("Deploying to mail.mseung.dev") for the one-time setup.
+
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      # Overrides DB_PATH from .env: inside the container the archive is the
+      # mounted volume below, regardless of the host-side path.
+      DB_PATH: /data/app.db
+    volumes:
+      # The existing ./data/app.db is picked up as-is — no migration needed.
+      - ./data:/data
+    ports:
+      # Loopback only. Publishing 0.0.0.0 here would put the archive on the
+      # local network, bypassing the tunnel; the tunnel reaches it over the
+      # compose network instead.
+      - "127.0.0.1:3000:3000"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    # Token-based ("remotely managed") tunnel: routing and the public hostname
+    # are configured in the Cloudflare Zero Trust dashboard, which is what lets
+    # this run headless with no interactive browser login on the server.
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    depends_on:
+      app:
+        condition: service_healthy

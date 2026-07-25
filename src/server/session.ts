@@ -8,6 +8,7 @@ import { config } from "./config";
 
 const SESSION_COOKIE = "sid";
 const STATE_COOKIE = "oauth_state";
+const USER_COOKIE = "uid";
 
 function sign(value: string): string {
   return createHmac("sha256", config.sessionSecret).update(value).digest("base64url");
@@ -42,8 +43,14 @@ function makeCookie(
     `${name}=${encodeURIComponent(value)}`,
     "Path=/",
     "HttpOnly",
+    // Lax rather than Strict: Google's OAuth callback is a top-level cross-site
+    // GET navigation and would not send a Strict cookie. Lax still blocks the
+    // cookie on cross-site POSTs, which is what protects the mutating routes.
     "SameSite=Lax",
   ];
+  // Behind a TLS-terminating tunnel this process only ever sees plain HTTP, so
+  // Secure comes from configuration rather than the request.
+  if (config.cookieSecure) parts.push("Secure");
   if (opts.maxAge !== undefined) parts.push(`Max-Age=${opts.maxAge}`);
   return parts.join("; ");
 }
@@ -68,6 +75,23 @@ export function sessionCookie(accountId: number): string {
 
 export function clearSessionCookie(): string {
   return makeCookie(SESSION_COOKIE, "", { maxAge: 0 });
+}
+
+// --- Client login session (the public-facing gate) ---
+//
+// Unlike the Gmail account cookie above, this one carries an opaque random
+// token that is looked up in `user_sessions`, so it can be revoked server-side.
+
+export function getUserToken(req: Request): string | undefined {
+  return parseCookies(req).get(USER_COOKIE);
+}
+
+export function userCookie(token: string, maxAge: number): string {
+  return makeCookie(USER_COOKIE, token, { maxAge });
+}
+
+export function clearUserCookie(): string {
+  return makeCookie(USER_COOKIE, "", { maxAge: 0 });
 }
 
 // --- OAuth state (CSRF protection for the login redirect) ---

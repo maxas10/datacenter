@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import "./index.css";
 import { api, HttpError } from "./api";
+import { ClientLogin } from "./components/ClientLogin";
 import { Login } from "./components/Login";
 import { MessageList } from "./components/MessageList";
 import { MessageView } from "./components/MessageView";
@@ -32,7 +33,9 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
 
-  const loggedIn = Boolean(me?.account);
+  // Two gates: the client login, then the Gmail account attached to it.
+  const signedIn = Boolean(me?.user);
+  const loggedIn = signedIn && Boolean(me?.account);
 
   const loadList = useCallback(
     async (q: string, append: boolean, curLen = 0) => {
@@ -43,7 +46,9 @@ export function App() {
         setMessages(prev => (append ? [...prev, ...res.messages] : res.messages));
       } catch (e) {
         if (e instanceof HttpError && e.status === 401) {
-          setMe({ account: null, googleConfigured: true });
+          // Could be an expired client session or a dropped Gmail account —
+          // ask the server which, so we show the right screen.
+          api.me().then(setMe).catch(() => setMe(null));
         } else {
           setBanner("Failed to load messages.");
         }
@@ -65,7 +70,7 @@ export function App() {
     api
       .me()
       .then(setMe)
-      .catch(() => setMe({ account: null, googleConfigured: false }))
+      .catch(() => setMe({ user: null, account: null, googleConfigured: false }))
       .finally(() => setMeLoading(false));
   }, []);
 
@@ -141,16 +146,45 @@ export function App() {
     }
   };
 
-  const handleLogout = async () => {
+  const resetView = () => {
+    setMessages([]);
+    setTotal(0);
+    setQuery("");
+    setSelectedId(null);
+    setDetail(null);
+    setWatch(null);
+    setBanner(null);
+  };
+
+  /** Sign out of the client login entirely (also drops the Gmail account). */
+  const handleSignOut = async () => {
+    try {
+      await api.signOut();
+    } finally {
+      setMe(m => ({ user: null, account: null, googleConfigured: m?.googleConfigured ?? true }));
+      resetView();
+    }
+  };
+
+  /** Detach the Gmail account but stay signed in as the client. */
+  const handleDisconnectGmail = async () => {
     try {
       await api.logout();
     } finally {
-      setMe({ account: null, googleConfigured: true });
-      setMessages([]);
-      setSelectedId(null);
-      setDetail(null);
-      setWatch(null);
+      setMe(m => (m ? { ...m, account: null } : m));
+      resetView();
     }
+  };
+
+  const handleLoginSuccess = (username: string) => {
+    setLoginError(null);
+    setMe(m => ({
+      user: { username },
+      account: null,
+      googleConfigured: m?.googleConfigured ?? true,
+    }));
+    // Pick up the Gmail account if this browser already had one attached.
+    api.me().then(setMe).catch(() => {});
   };
 
   const handleDelete = async (id: number, mode: "trash" | "permanent") => {
@@ -173,11 +207,19 @@ export function App() {
     );
   }
 
+  // Gate 1: the client login.
+  if (!signedIn) {
+    return <ClientLogin onSuccess={handleLoginSuccess} />;
+  }
+
+  // Gate 2: attach a Gmail account to archive.
   if (!loggedIn) {
     return (
       <Login
         googleConfigured={me?.googleConfigured ?? false}
         error={loginError}
+        username={me?.user?.username ?? null}
+        onSignOut={handleSignOut}
       />
     );
   }
@@ -235,8 +277,16 @@ export function App() {
             {me?.account?.email}
           </span>
           <button
-            onClick={handleLogout}
+            onClick={handleDisconnectGmail}
+            className="hidden sm:block text-sm text-slate-500 hover:text-slate-800"
+            title="Detach this Gmail account but stay signed in"
+          >
+            Disconnect
+          </button>
+          <button
+            onClick={handleSignOut}
             className="text-sm text-slate-500 hover:text-slate-800"
+            title={`Signed in as ${me?.user?.username}`}
           >
             Sign out
           </button>

@@ -41,6 +41,15 @@ export class HttpError extends Error {
 export const api = {
   me: () => getJson<MeResponse>("/api/me"),
 
+  login: (username: string, password: string) =>
+    postJson<{ ok: boolean; user: { username: string } }>("/api/auth/login", {
+      username,
+      password,
+    }),
+
+  /** Ends the client session (and drops the Gmail account selection). */
+  signOut: () => postJson<{ ok: boolean }>("/api/auth/logout"),
+
   messages: (q: string, offset: number, limit: number) =>
     getJson<{
       messages: MessageSummary[];

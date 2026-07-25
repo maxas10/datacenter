@@ -70,6 +70,30 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_attachments_message
     ON attachments(message_id);
+
+  -- Client logins. These gate the whole app; the Gmail accounts above sit
+  -- behind them. Usernames are compared case-insensitively.
+  CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL,
+    last_login_at INTEGER
+  );
+
+  -- Server-side sessions so a login can actually be revoked (changing a
+  -- password or signing out drops the rows). Only the SHA-256 of the cookie
+  -- token is stored, so a leaked database does not hand over live sessions.
+  CREATE TABLE IF NOT EXISTS user_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    user_agent TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_user_sessions_user
+    ON user_sessions(user_id);
 `);
 
 export interface AccountRow {
@@ -181,4 +205,92 @@ export function messageExists(accountId: number, gmailId: string): boolean {
     .query("SELECT 1 FROM messages WHERE account_id = ? AND gmail_id = ?")
     .get(accountId, gmailId);
   return row != null;
+}
+
+// --- Client users & sessions ------------------------------------------------
+
+export interface UserRow {
+  id: number;
+  username: string;
+  password_hash: string;
+  created_at: number;
+  last_login_at: number | null;
+}
+
+export interface UserSessionRow {
+  token_hash: string;
+  user_id: number;
+  created_at: number;
+  expires_at: number;
+  user_agent: string | null;
+}
+
+export function getUserById(id: number): UserRow | null {
+  return db.query("SELECT * FROM users WHERE id = ?").get(id) as UserRow | null;
+}
+
+export function getUserByUsername(username: string): UserRow | null {
+  return db
+    .query("SELECT * FROM users WHERE username = ?")
+    .get(username) as UserRow | null;
+}
+
+export function listUsers(): UserRow[] {
+  return db.query("SELECT * FROM users ORDER BY id").all() as UserRow[];
+}
+
+export function countUsers(): number {
+  return (db.query("SELECT COUNT(*) AS c FROM users").get() as { c: number }).c;
+}
+
+export function insertUser(username: string, passwordHash: string): UserRow {
+  db.query(
+    "INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)",
+  ).run(username, passwordHash, Date.now());
+  return getUserByUsername(username)!;
+}
+
+/** Changing a password drops every existing session for that user. */
+export function setUserPassword(id: number, passwordHash: string): void {
+  db.query("UPDATE users SET password_hash = ? WHERE id = ?").run(passwordHash, id);
+  deleteSessionsForUser(id);
+}
+
+export function deleteUser(id: number): void {
+  db.query("DELETE FROM users WHERE id = ?").run(id);
+}
+
+export function touchUserLogin(id: number): void {
+  db.query("UPDATE users SET last_login_at = ? WHERE id = ?").run(Date.now(), id);
+}
+
+export function insertSession(
+  tokenHash: string,
+  userId: number,
+  expiresAt: number,
+  userAgent: string | null,
+): void {
+  db.query(
+    `INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at, user_agent)
+     VALUES (?, ?, ?, ?, ?)`,
+  ).run(tokenHash, userId, Date.now(), expiresAt, userAgent);
+}
+
+export function getSession(tokenHash: string): UserSessionRow | null {
+  return db
+    .query("SELECT * FROM user_sessions WHERE token_hash = ?")
+    .get(tokenHash) as UserSessionRow | null;
+}
+
+export function deleteSession(tokenHash: string): void {
+  db.query("DELETE FROM user_sessions WHERE token_hash = ?").run(tokenHash);
+}
+
+export function deleteSessionsForUser(userId: number): void {
+  db.query("DELETE FROM user_sessions WHERE user_id = ?").run(userId);
+}
+
+export function deleteExpiredSessions(): number {
+  return db.query("DELETE FROM user_sessions WHERE expires_at <= ?").run(Date.now())
+    .changes;
 }

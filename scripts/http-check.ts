@@ -7,6 +7,12 @@ process.env.DB_PATH = "data/_httpcheck.db";
 process.env.SESSION_SECRET = "http-check-secret";
 process.env.PORT = "3210";
 process.env.NODE_ENV = "production";
+// Bun auto-loads .env, which in a deployed checkout sets PUBLIC_URL. Clear it
+// so this suite always runs in local mode: otherwise the public-deployment
+// safety checks abort the server, and Secure cookies would not survive the
+// plain-http requests below.
+process.env.PUBLIC_URL = "";
+process.env.ALLOWED_GOOGLE_EMAILS = "";
 
 import { rmSync } from "node:fs";
 for (const suffix of ["", "-shm", "-wal"]) {
@@ -20,6 +26,11 @@ function assert(name: string, cond: boolean) {
 
 const { db, upsertAccount } = await import("../src/server/db");
 const { sessionCookie } = await import("../src/server/session");
+const { createUser, issueSession } = await import("../src/server/users");
+
+// A client login now gates everything; create one and mint a session for it.
+const user = await createUser("checkuser", "correct-horse-battery-staple");
+const userToken = issueSession(user.id, "http-check").token;
 
 const account = upsertAccount({
   email: "http@example.com",
@@ -56,13 +67,109 @@ const htmlId = insertAttachment("evil.html", "text/html");
 await import("../src/index"); // starts the server on PORT 3210
 
 const base = "http://localhost:3210";
-const cookie = sessionCookie(account.id).split(";")[0]!;
+const gmailCookie = sessionCookie(account.id).split(";")[0]!;
+const clientCookie = `uid=${userToken}`;
+const cookie = `${clientCookie}; ${gmailCookie}`;
 const authed = (path: string, headers: Record<string, string> = {}) =>
   fetch(`${base}${path}`, { headers: { cookie, ...headers } });
 
-// Auth guard
-const noAuth = await fetch(`${base}/api/messages/${messageId}/inline/${imgId}`);
-assert("http: inline endpoint 401 without session", noAuth.status === 401);
+// --- Client login gate ------------------------------------------------------
+
+const anon = await fetch(`${base}/api/messages/${messageId}/inline/${imgId}`);
+assert("gate: inline endpoint 401 with no cookies at all", anon.status === 401);
+
+// The important regression: a valid Gmail session must NOT be enough on its
+// own, or the public deployment would be wide open to a forged/stale sid.
+const gmailOnly = await fetch(`${base}/api/messages/${messageId}/inline/${imgId}`, {
+  headers: { cookie: gmailCookie },
+});
+assert("gate: 401 with a Gmail session but no client login", gmailOnly.status === 401);
+
+const listAnon = await fetch(`${base}/api/messages`);
+assert("gate: message list 401 without client login", listAnon.status === 401);
+
+const syncAnon = await fetch(`${base}/api/sync`, { method: "POST" });
+assert("gate: sync 401 without client login", syncAnon.status === 401);
+
+// OAuth start must be gated too, otherwise a stranger could kick off a Google
+// consent flow against this server's client credentials.
+const oauthAnon = await fetch(`${base}/auth/google`, { redirect: "manual" });
+assert(
+  "gate: /auth/google redirects to login when signed out",
+  oauthAnon.status === 302 &&
+    (oauthAnon.headers.get("location") ?? "").includes("login_required"),
+);
+
+// /api/me is deliberately open, but must reveal nothing before login.
+const meAnon = await fetch(`${base}/api/me`);
+const meAnonBody = (await meAnon.json()) as { user: unknown; account: unknown };
+assert(
+  "gate: /api/me reveals no user or account when signed out",
+  meAnon.status === 200 && meAnonBody.user === null && meAnonBody.account === null,
+);
+
+// --- Login endpoint ---------------------------------------------------------
+
+const badLogin = await fetch(`${base}/api/auth/login`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ username: "checkuser", password: "wrong-password-here" }),
+});
+assert("login: wrong password rejected", badLogin.status === 401);
+assert(
+  "login: failure sets no cookie",
+  badLogin.headers.get("set-cookie") === null,
+);
+
+const unknownUser = await fetch(`${base}/api/auth/login`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ username: "nobody", password: "wrong-password-here" }),
+});
+const badBody = (await badLogin.clone().json().catch(() => ({}))) as { error?: string };
+const unknownBody = (await unknownUser.json()) as { error?: string };
+assert(
+  "login: unknown user is indistinguishable from wrong password",
+  unknownUser.status === badLogin.status && unknownBody.error === badBody.error,
+);
+
+const goodLogin = await fetch(`${base}/api/auth/login`, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({
+    username: "checkuser",
+    password: "correct-horse-battery-staple",
+  }),
+});
+const setCookie = goodLogin.headers.get("set-cookie") ?? "";
+assert("login: correct password accepted", goodLogin.status === 200);
+assert("login: issues a uid cookie", setCookie.includes("uid="));
+assert("login: session cookie is HttpOnly", /httponly/i.test(setCookie));
+assert("login: session cookie is SameSite=Lax", /samesite=lax/i.test(setCookie));
+
+// Cross-site POSTs are rejected even when a valid cookie is presented.
+const crossOrigin = await fetch(`${base}/api/sync`, {
+  method: "POST",
+  headers: { cookie, Origin: "https://evil.example" },
+});
+assert("gate: cross-origin POST rejected", crossOrigin.status === 403);
+
+// A revoked session stops working immediately (this is what a signed-cookie
+// session could not do, and why sessions are stored server-side).
+const throwaway = issueSession(user.id, "throwaway").token;
+const throwawayCookie = `uid=${throwaway}; ${gmailCookie}`;
+const beforeRevoke = await fetch(`${base}/api/messages`, {
+  headers: { cookie: throwawayCookie },
+});
+const { revokeSession } = await import("../src/server/users");
+revokeSession(throwaway);
+const afterRevoke = await fetch(`${base}/api/messages`, {
+  headers: { cookie: throwawayCookie },
+});
+assert(
+  "session: works before revocation and fails after",
+  beforeRevoke.status === 200 && afterRevoke.status === 401,
+);
 
 // Message detail exposes preview + download URLs
 const detailRes = await authed(`/api/messages/${messageId}`);
